@@ -1,4 +1,6 @@
 import argparse
+from pathlib import Path
+
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
@@ -36,6 +38,9 @@ if __name__ == "__main__":
     )
     rr.script_add_args(parser)
     args = parser.parse_args()
+
+    if args.save:
+        Path(args.save).parent.mkdir(parents=True, exist_ok=True)
 
     with open(args.layout, "r") as f:
         layout_content = f.read()

@@ -1,8 +1,9 @@
 import argparse
 
 import torch
-import spatiallm
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+from spatiallm import register_models
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser("Initialize SpatialLM weight")
@@ -37,6 +38,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     print("Loading config...")
+    register_models()
     config = AutoConfig.from_pretrained(args.spatiallm_weight)
     spatiallm_model = AutoModelForCausalLM.from_config(config)
 

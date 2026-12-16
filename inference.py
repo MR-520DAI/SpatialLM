@@ -6,10 +6,11 @@ import torch
 import numpy as np
 from tqdm import tqdm
 from threading import Thread
+from pathlib import Path
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from transformers import TextIteratorStreamer, set_seed
 
-from spatiallm import Layout
+from spatiallm import Layout, register_models
 from spatiallm.pcd import load_o3d_pcd, get_points_and_colors, cleanup_pcd, Compose
 
 DETECT_TYPE_PROMPT = {
@@ -225,7 +226,7 @@ if __name__ == "__main__":
         "-t",
         "--code_template_file",
         type=str,
-        default="code_template.txt",
+        default=str(Path(__file__).with_name("code_template.txt")),
         help="Path to the code template file",
     )
     parser.add_argument(
@@ -273,6 +274,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     # load the model
+    register_models()
     tokenizer = AutoTokenizer.from_pretrained(args.model_path)
     model = AutoModelForCausalLM.from_pretrained(
         args.model_path, torch_dtype=getattr(torch, args.inference_dtype)
@@ -323,6 +325,7 @@ if __name__ == "__main__":
 
         # check if the output path is a file or directory
         if os.path.splitext(args.output)[-1]:
+            Path(args.output).parent.mkdir(parents=True, exist_ok=True)
             with open(args.output, "w") as f:
                 f.write(pred_language_string)
         else:

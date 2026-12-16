@@ -14,6 +14,8 @@ from transformers import (
     AutoTokenizer,
 )
 
+from spatiallm import register_models
+
 from . import logging
 from .utils import check_version, count_parameters, is_env_enabled
 from .patcher import patch_config, patch_model, patch_tokenizer, patch_processor
@@ -83,6 +85,7 @@ def _get_init_kwargs(model_args: "ModelArguments") -> dict[str, Any]:
 
 def load_config(model_args: "ModelArguments") -> "PretrainedConfig":
     r"""Load model config."""
+    register_models()
     init_kwargs = _get_init_kwargs(model_args)
     return AutoConfig.from_pretrained(model_args.model_name_or_path, **init_kwargs)
 

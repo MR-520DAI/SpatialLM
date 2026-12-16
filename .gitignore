@@ -170,3 +170,4 @@ cython_debug/
 # 数据
 data/*
 runs/*
+models/*
