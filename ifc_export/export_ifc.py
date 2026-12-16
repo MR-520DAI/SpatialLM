@@ -5,7 +5,6 @@ import json
 import math
 import sys
 import tempfile
-from itertools import combinations
 from pathlib import Path
 
 if not __package__:
@@ -32,6 +31,7 @@ from .reconstruction import (
     pair_faces,
     polygons,
     read_cloud,
+    wall_contacts,
     walls_and_rooms,
 )
 
@@ -41,20 +41,23 @@ def place(model,obj,anchor,angle=0.0):
     matrix=np.array([[c,-s,0.,x],[s,c,0.,y],[0.,0.,1.,z],[0.,0.,0.,1.]])
     geometry.edit_object_placement(model,product=obj,matrix=matrix)
 
-def add_prism(model,obj,shape,anchor,height,body):
+def add_prism(model,obj,shape,anchor,height,body,wall_solids=()):
     ax,ay,az=anchor
     def loop(points):
         return model.createIfcPolyline([model.createIfcCartesianPoint((float(x-ax),float(y-ay))) for x,y in points])
     solids=[]
-    for poly in polygons(shape):
+    profiles = [(solid.footprint, solid.bottom, solid.top - solid.bottom) for solid in wall_solids]
+    if not profiles:
+        profiles = [(poly, az, height) for poly in polygons(shape)]
+    for poly, bottom, depth in profiles:
         poly=orient(poly,sign=1.)
         outer=loop(poly.exterior.coords)
         if poly.interiors:
             profile=model.createIfcArbitraryProfileDefWithVoids('AREA',None,outer,[loop(ring.coords) for ring in poly.interiors])
         else:
             profile=model.createIfcArbitraryClosedProfileDef('AREA',None,outer)
-        local=model.createIfcAxis2Placement3D(model.createIfcCartesianPoint((0.,0.,0.)),None,None)
-        solids.append(model.createIfcExtrudedAreaSolid(profile,local,model.createIfcDirection((0.,0.,1.)),float(height)))
+        local=model.createIfcAxis2Placement3D(model.createIfcCartesianPoint((0.,0.,float(bottom-az))),None,None)
+        solids.append(model.createIfcExtrudedAreaSolid(profile,local,model.createIfcDirection((0.,0.,1.)),float(depth)))
     representation=model.createIfcShapeRepresentation(body,'Body','SweptSolid',solids)
     geometry.assign_representation(model,product=obj,representation=representation)
     place(model,obj,anchor)
@@ -83,7 +86,7 @@ def build_model(stem,walls,rooms,slab,apertures,objects):
     for i,w in enumerate(walls,1):
         entity=root.create_entity(model,ifc_class='IfcWall',name=f'Wall {i:03d}')
         anchor=(*w.xy(w.start),w.z)
-        add_prism(model,entity,w.footprint,anchor,w.height,body)
+        add_prism(model,entity,w.footprint,anchor,w.height,body,wall_solids=w.solids)
         endpoint=(w.length,0.,0.) if w.axis==0 else (0.,w.length,0.)
         axis_curve=model.createIfcPolyline([model.createIfcCartesianPoint(x) for x in ((0.,0.,0.),endpoint)])
         geometry.assign_representation(model,product=entity,representation=model.createIfcShapeRepresentation(axis_context,'Axis','Curve3D',[axis_curve]))
@@ -91,9 +94,8 @@ def build_model(stem,walls,rooms,slab,apertures,objects):
               'NominalThicknessMetres':w.thickness,'ThicknessSource':w.depth_source})
         wall_entities.append(entity)
         elements.append(entity)
-    for (i,a),(j,b) in combinations(enumerate(walls),2):
-        if a.axis!=b.axis and a.footprint.boundary.intersection(b.footprint.boundary).length>.035:
-            model.createIfcRelConnectsElements(ifc.guid.new(),None,None,None,None,wall_entities[i],wall_entities[j])
+    for i, j in wall_contacts(walls):
+        model.createIfcRelConnectsElements(ifc.guid.new(),None,None,None,None,wall_entities[i],wall_entities[j])
     spaces=[]
     for i,room in enumerate(sorted(rooms,key=lambda p:(p.centroid.y,p.centroid.x)),1):
         space=root.create_entity(model,ifc_class='IfcSpace',name=f'Space {i:02d}')
@@ -153,22 +155,31 @@ def verify(path,walls,apertures):
     assert len(model.by_type('IfcOpeningElement'))==len(apertures)
     assert len(model.by_type('IfcRelVoidsElement'))==len(apertures)
     assert len(model.by_type('IfcRelFillsElement'))==len(apertures)
+    ifc_walls = model.by_type('IfcWall')
+    assert len(ifc_walls) == len(walls)
+    connections = model.by_type('IfcRelConnectsElements', include_subtypes=False)
+    connected_ids = {(link.RelatingElement.id(), link.RelatedElement.id()) for link in connections}
+    expected_ids = {(ifc_walls[i].id(), ifc_walls[j].id()) for i, j in wall_contacts(walls)}
+    assert connected_ids == expected_ids and len(connections) == len(expected_ids)
     settings=geom.settings()
     no_cuts=geom.settings()
     no_cuts.set('disable-opening-subtractions',True)
     by_wall={}
     for aperture in apertures:
         by_wall.setdefault(aperture.host,[]).append(aperture)
-    for i,item in enumerate(model.by_type('IfcWall')):
+    for i,item in enumerate(ifc_walls):
         gross=shape_volume(no_cuts,item)
         net=shape_volume(settings,item)
-        expected=sum(o.cut.intersection(walls[i].footprint).area*(o.top-o.bottom) for o in by_wall.get(i,[]))
+        wall = walls[i]
+        expected_gross = sum(solid.footprint.area * (solid.top - solid.bottom) for solid in wall.solids)
+        expected = sum(wall.opening_volume(o.cut, o.bottom, o.top) for o in by_wall.get(i, []))
         assert gross>1e-6 and net>1e-6, (item.Name,gross,net)
+        assert abs(gross - expected_gross) < max(.00001, .0001 * expected_gross), (item.Name, gross, expected_gross)
         assert abs((gross-net)-expected)<max(.0008,.015*expected), (item.Name,gross,net,expected)
     for cls in ('IfcDoor','IfcWindow','IfcSpace','IfcSlab','IfcFurnishingElement'):
         for item in model.by_type(cls):
             assert shape_volume(settings,item)>1e-7, (cls,item.Name)
-    return len(model.by_type('IfcRelConnectsElements'))
+    return len(connections)
 
 
 def main():
@@ -197,23 +208,29 @@ def main():
     rough=merge_runs(rough,.049,.06)
     wall_candidates,num_pairs=pair_faces(rough)
     cloud_fitted=estimate_unpaired(wall_candidates,read_cloud(args.point_cloud))
-    wall_candidates=merge_runs(wall_candidates,.030,.215)
+    wall_candidates=merge_runs(wall_candidates,.050,.250)
     adjusted_ends=joints(wall_candidates)
+    junction_solids = [(wall.raw_footprint(), round(wall.z, 6), round(wall.z + wall.height, 6)) for wall in wall_candidates]
     walls,rooms,slab=walls_and_rooms(wall_candidates)
     access=[('Door',d) for d in doors]+[('Window',w) for w in windows]
     apertures,unresolved,adjusted_openings=openings(walls,access,{w.name:w for w in raw})
-    new_solids=[(w.footprint,w.z,w.z+w.height) for w in walls]
+    new_solids = [(solid.footprint, solid.bottom, solid.top) for w in walls for solid in w.solids]
+    junction_volume = sum(p.area * (top - bottom) for p, bottom, top in junction_solids)
+    wall_volume = sum(p.area * (top - bottom) for p, bottom, top in new_solids)
+    volume_change = wall_volume - (junction_volume - overlap_volume(junction_solids))
     stats={'scene':stem,'raw_walls':len(raw),'zero':len(zero),'walls':len(walls),'paired':num_pairs,
            'point_cloud_fits':cloud_fitted,'default':sum(w.depth_source=='Assumed 160 mm' for w in walls),
            'joints_adjusted':adjusted_ends,'spaces':len(rooms),'space_areas':[round(r.area,1) for r in rooms],
            'slab_area':round(slab.area,1),'slab_parts':len(polygons(slab)),
            'wall_overlap_before_m3':round(overlap_volume(initial),5),'wall_overlap_after_m3':round(overlap_volume(new_solids),7),
+           'wall_partition_volume_change_m3':round(volume_change, 7),
            'wall_groups':len(polygons(unary_union([w.footprint for w in walls]))),
            'disconnected_wall_profiles':sum(len(polygons(w.footprint))>1 for w in walls),
            'door':sum(o.kind=='Door' for o in apertures),'window':sum(o.kind=='Window' for o in apertures),
            'duplicates_openings':len(access)-len(apertures)-len(unresolved),'unresolved_openings':unresolved,
            'adjusted_openings':adjusted_openings, 'furnishing':len(objects)}
     assert stats['wall_overlap_after_m3']<1e-5
+    assert abs(volume_change) < 1e-5, volume_change
     print(json.dumps(stats,ensure_ascii=True),flush=True)
 
     with tempfile.TemporaryDirectory(prefix='spatiallm-ifc-') as directory:

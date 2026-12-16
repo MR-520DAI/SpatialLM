@@ -11,6 +11,16 @@ from shapely.ops import polygonize, unary_union
 
 from .layout_input import wall_length
 
+GRID_SIZE = 0.0001
+
+
+@dataclass(frozen=True)
+class WallSolid:
+    footprint: Polygon
+    bottom: float
+    top: float
+
+
 @dataclass
 class Wall:
     axis: int
@@ -26,6 +36,7 @@ class Wall:
     depth_source: str = 'Assumed 160 mm'
     reach: list = field(default_factory=lambda: [0., 0.])
     footprint: object = None
+    solids: tuple[WallSolid, ...] = ()
 
     @property
     def length(self):
@@ -40,7 +51,14 @@ class Wall:
 
     def raw_footprint(self):
         half = self.thickness / 2
-        return set_precision(self.strip(self.start-self.reach[0], self.end+self.reach[1], self.line-half, self.line+half), .0001)
+        return set_precision(self.strip(self.start-self.reach[0], self.end+self.reach[1], self.line-half, self.line+half), GRID_SIZE)
+
+    def opening_volume(self, cut, bottom, top):
+        return sum(
+            solid.footprint.intersection(cut).area * (min(top, solid.top) - max(bottom, solid.bottom))
+            for solid in self.solids
+            if min(top, solid.top) > max(bottom, solid.bottom)
+        )
 
 def normalize(walls):
     out = []
@@ -66,7 +84,7 @@ def compatible(a,b):
     return a.axis == b.axis and abs(a.z-b.z)<.06 and abs(a.height-b.height)<.1
 
 def merge_runs(walls, offset, gap):
-    walls = sorted(walls, key=lambda w: (-w.paired,-w.length,w.axis,w.line,w.start))
+    walls = sorted(walls, key=lambda w: (-w.from_faces, -w.paired, -w.length, w.axis, w.line, w.start))
     i = 0
     while i < len(walls):
         a = walls[i]
@@ -74,11 +92,13 @@ def merge_runs(walls, offset, gap):
         for j in range(i+1,len(walls)):
             b = walls[j]
             delta = abs(a.line-b.line)
-            if not compatible(a,b) or delta > offset or overlap(a,b) < -gap:
+            shared = overlap(a, b)
+            if not compatible(a, b) or delta > offset or shared < -gap:
                 continue
-            if delta > .015 and overlap(a,b) < max(.25, .55*min(a.length,b.length)):
+            lateral_touch = delta <= min(a.thickness, b.thickness) / 3 and shared >= -.075
+            if delta > .015 and shared < max(.25, .55 * min(a.length, b.length)) and not lateral_touch:
                 continue
-            if a.paired and b.paired and abs(a.thickness-b.thickness)>.065:
+            if a.from_faces and b.from_faces and abs(a.thickness - b.thickness) > .065:
                 continue
             a.start, a.end = min(a.start,b.start), max(a.end,b.end)
             a.sources.update(b.sources)
@@ -167,7 +187,8 @@ def pair_faces(walls):
     for (i,a),(j,b) in combinations(enumerate(walls),2):
         delta=abs(a.line-b.line)
         shared=overlap(a,b)
-        if (compatible(a,b) and .055<=delta<=.335 and shared>=.38
+        if (a.depth_source == b.depth_source == 'Assumed 160 mm'
+                and compatible(a,b) and .055<=delta<=.335 and shared>=.38
                 and shared>=.63*min(a.length,b.length) and shared>=.43*max(a.length,b.length)):
             score=shared + .45*shared/max(a.length,b.length) - .9*max(0.,delta-.22)
             ranking.append((score,i,j))
@@ -193,37 +214,46 @@ def pair_faces(walls):
     return combined,len(consumed)//2
 
 def joints(walls):
-    updates={}
-    for i,w in enumerate(walls):
-        for side,end in enumerate((w.start,w.end)):
-            matches=[]
-            for j,other in enumerate(walls):
-                if w.axis==other.axis or abs(w.z-other.z)>.06:
-                    continue
-                dx=abs(other.line-end)
-                dy=max(other.start-w.line,w.line-other.end,0)
-                dist=math.hypot(dx,dy)
-                if dist<=.28 and dx<=min(.24,w.length*.48+.02):
-                    matches.append((dist,dx,j))
-            if matches:
-                _,_,j=min(matches)
-                updates[(i,side)]=j
-    old=[(w.start,w.end) for w in walls]
-    for (i,side),j in updates.items():
-        w,o=walls[i],walls[j]
-        if side==0:
-            w.start=o.line
-        else:
-            w.end=o.line
-    for i,w in enumerate(walls):
-        if w.length<.045:
-            w.start,w.end=old[i]
-    for (i,side),j in updates.items():
-        w,o=walls[i],walls[j]
-        end=(w.start,w.end)[side]
-        if abs(end-o.line)>.0002 or not o.start-.001<=w.line<=o.end+.001:
+    """Snap compatible ends to a shared axis intersection, then give them material to trim."""
+    candidates = []
+    ends = [[wall.start, wall.end] for wall in walls]
+    for (i, a), (j, b) in combinations(enumerate(walls), 2):
+        if a.axis == b.axis or min(a.z + a.height, b.z + b.height) <= max(a.z, b.z):
             continue
-        w.reach[side]=o.thickness/2
+        a_side = min(range(2), key=lambda side: abs(ends[i][side] - b.line))
+        b_side = min(range(2), key=lambda side: abs(ends[j][side] - a.line))
+        a_distance = abs(ends[i][a_side] - b.line)
+        b_distance = abs(ends[j][b_side] - a.line)
+        a_near_end = a_distance <= min(.28, a.length * .45 + .02)
+        b_near_end = b_distance <= min(.28, b.length * .45 + .02)
+
+        if a_near_end and b_near_end and math.hypot(a_distance, b_distance) <= .34:
+            candidates.append((math.hypot(a_distance, b_distance), ((i, a_side, j), (j, b_side, i))))
+        elif a_near_end and b.start <= a.line <= b.end:
+            candidates.append((a_distance, ((i, a_side, j),)))
+        elif b_near_end and a.start <= b.line <= a.end:
+            candidates.append((b_distance, ((j, b_side, i),)))
+
+    updates = {}
+    for _, connections in sorted(candidates):
+        trial = []
+        for i, side, other in connections:
+            bounds = ends[i].copy()
+            bounds[side] = walls[other].line
+            if (i, side) in updates or bounds[1] - bounds[0] < .025:
+                break
+            trial.append(bounds)
+        else:
+            for (i, side, other), bounds in zip(connections, trial):
+                ends[i] = bounds
+                updates[i, side] = other
+
+    for wall, (start, end) in zip(walls, ends):
+        wall.start, wall.end = start, end
+    for (i, side), j in updates.items():
+        wall, other = walls[i], walls[j]
+        if other.start - GRID_SIZE <= wall.line <= other.end + GRID_SIZE:
+            wall.reach[side] = other.thickness / 2
     return len(updates)
 
 def polygons(shape):
@@ -233,21 +263,74 @@ def polygons(shape):
         return [shape]
     return [p for item in getattr(shape,'geoms',[]) for p in polygons(item)]
 
+def partition_walls(walls):
+    """Partition upright wall volumes wherever their vertical intervals overlap."""
+    through = [0] * len(walls)
+    for (i, a), (j, b) in combinations(enumerate(walls), 2):
+        if a.axis == b.axis or min(a.z + a.height, b.z + b.height) <= max(a.z, b.z):
+            continue
+        if a.start + a.thickness < b.line < a.end - a.thickness and min(abs(b.start - a.line), abs(b.end - a.line)) <= GRID_SIZE:
+            through[i] += 1
+        if b.start + b.thickness < a.line < b.end - b.thickness and min(abs(a.start - b.line), abs(a.end - b.line)) <= GRID_SIZE:
+            through[j] += 1
+
+    ordered = sorted(enumerate(walls), key=lambda item: (-through[item[0]], -item[1].length, -item[1].thickness))
+    footprints = [wall.raw_footprint() for wall in walls]
+    heights = [(round(wall.z, 6), round(wall.z + wall.height, 6)) for wall in walls]
+    levels = sorted({height for interval in heights for height in interval})
+    slices = [[] for _ in walls]
+    for bottom, top in zip(levels, levels[1:]):
+        occupied = Polygon()
+        for index, _ in ordered:
+            low, high = heights[index]
+            if low > bottom or high < top:
+                continue
+            profile = footprints[index].difference(occupied)
+            occupied = occupied.union(footprints[index])
+            parts = polygons(profile)
+            if not parts:
+                continue
+            previous = slices[index][-len(parts):]
+            if len(previous) == len(parts) and all(
+                solid.top == bottom and solid.footprint.equals(part) for solid, part in zip(previous, parts)
+            ):
+                slices[index][-len(parts):] = [replace(solid, top=top) for solid in previous]
+            else:
+                slices[index].extend(WallSolid(part, bottom, top) for part in parts)
+
+    gross = []
+    for index, wall in enumerate(walls):
+        solids = tuple(slices[index])
+        if solids:
+            footprint = unary_union([solid.footprint for solid in solids])
+            gross.append(replace(wall, solids=solids, footprint=footprint))
+    for index, wall in enumerate(walls):
+        if not slices[index]:
+          for owner in gross:
+            if owner.opening_volume(footprints[index], *heights[index]) > GRID_SIZE**3:
+                owner.sources.update(wall.sources)
+    return gross
+
+
+def wall_contacts(walls):
+    for (i, a), (j, b) in combinations(enumerate(walls), 2):
+        if not a.footprint.intersects(b.footprint):
+            continue
+        if any(solids_share_face(first, second) for first in a.solids for second in b.solids):
+            yield i, j
+
+
+def solids_share_face(a, b):
+    shared_height = min(a.top, b.top) - max(a.bottom, b.bottom)
+    if shared_height > GRID_SIZE:
+        return a.footprint.boundary.intersection(b.footprint.boundary).length > GRID_SIZE
+    if abs(shared_height) <= GRID_SIZE:
+        return a.footprint.intersection(b.footprint).area > GRID_SIZE**2
+    return False
+
+
 def walls_and_rooms(walls):
-    ordered=sorted(walls,key=lambda w:(-w.thickness,-w.length,w.axis,w.line,w.start))
-    gross=[]
-    for w in ordered:
-        footprint=w.raw_footprint()
-        for previous in gross:
-            if abs(w.z-previous.z)<.06:
-                footprint=footprint.difference(previous.footprint)
-        pieces=[p for p in polygons(footprint) if p.area>.0001]
-        for piece in pieces:
-            bounds=piece.bounds
-            lo=max(w.start,bounds[w.axis])
-            hi=min(w.end,bounds[w.axis+2])
-            if hi-lo>.025:
-                gross.append(replace(w,start=lo,end=hi,footprint=piece))
+    gross = partition_walls(walls)
     boundary=unary_union([LineString((w.xy(w.start),w.xy(w.end))) for w in gross])
     wall_union=unary_union([w.footprint for w in gross])
     candidates=[]
@@ -311,31 +394,25 @@ def openings(walls, fixtures, original):
                 continue
             if required_axis is None and delta>.10:
                 continue
+            low = max(wall.z, item.cz - item.height / 2)
+            high = min(wall.z + wall.height, item.cz + item.height / 2)
+            if high - low < max(.27, .62 * item.height):
+                continue
+            if kind == 'Door' and low - wall.z < .08:
+                low = wall.z
             half=wall.thickness/2+.025
             candidate_cut=wall.strip(lo,hi,wall.line-half,wall.line+half)
-            coverage=wall.footprint.intersection(candidate_cut).area/((hi-lo)*wall.thickness)
+            coverage = wall.opening_volume(candidate_cut, low, high) / ((hi - lo) * wall.thickness * (high - low))
             if coverage<.53:
                 continue
-            possible.append(((hi-lo)/item.width - 2.0*delta + (.23 if attached else 0.)+.20*coverage,i,lo,hi))
+            score = (hi - lo) / item.width - 2.0 * delta + (.23 if attached else 0.) + .20 * coverage
+            possible.append((score, i, lo, hi, low, high, candidate_cut))
         if not possible:
             unresolved.append((item.name,'no geometrically supported host'))
             continue
-        _,idx,a,b=max(possible)
-        wall=walls[idx]
-        low,high=max(wall.z,item.cz-item.height*.5),min(wall.z+wall.height,item.cz+item.height*.5)
-        if high-low<max(.27,.62*item.height):
-            unresolved.append((item.name,'height does not fit host'))
-            continue
-        if kind=='Door' and 0<=low-wall.z<.08:
-            low=wall.z
+        _, idx, a, b, low, high, cut = max(possible, key=lambda candidate: candidate[:2])
         if b-a<item.width-.04 or abs(low-(item.cz-item.height*.5))>.045 or abs(high-(item.cz+item.height*.5))>.045:
             adjusted.append(item.name)
-        half=wall.thickness/2+.025
-        cut=wall.strip(a,b,wall.line-half,wall.line+half)
-        area=cut.intersection(wall.footprint).area
-        if area<.53*(b-a)*wall.thickness:
-            unresolved.append((item.name,'junction leaves insufficient wall for an opening'))
-            continue
         same=next((o for o in out if o.host==idx and abs(o.bottom-low)<.16 and abs(o.top-high)<.19
                    and min(o.end,b)-max(o.start,a)>.70*min(b-a,o.end-o.start)),None)
         if same:
