@@ -166,3 +166,7 @@ cython_debug/
 *.txt
 *.rrd
 *.ply
+
+# 数据
+data/*
+runs/*
