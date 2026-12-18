@@ -21,14 +21,13 @@ from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 from .layout_input import parse_spatiallm_txt
+from .passages import infer_passages
+from .wall_fitting import fit_walls
 from .reconstruction import (
-    estimate_unpaired,
     joints,
-    merge_runs,
     normalize,
     openings,
     overlap_volume,
-    pair_faces,
     polygons,
     read_cloud,
     wall_contacts,
@@ -125,6 +124,9 @@ def build_model(stem,walls,rooms,slab,apertures,objects):
         anchor=(*host.xy(aperture.start),aperture.bottom)
         add_prism(model,opening,aperture.cut,anchor,aperture.top-aperture.bottom,body)
         feature.add_feature(model,feature=opening,element=target)
+        if aperture.kind == 'Passage':
+            add_provenance(model, opening, {'Method': 'Point cloud gap', 'NeedsReview': True})
+            continue
         element=root.create_entity(model,ifc_class='Ifc'+aperture.kind,name=name)
         panel_depth=min(.048,host.thickness*.62)
         bisector=(aperture.start+aperture.end)/2
@@ -154,7 +156,7 @@ def verify(path,walls,apertures):
     assert not logger.statements, logger.statements[:4]
     assert len(model.by_type('IfcOpeningElement'))==len(apertures)
     assert len(model.by_type('IfcRelVoidsElement'))==len(apertures)
-    assert len(model.by_type('IfcRelFillsElement'))==len(apertures)
+    assert len(model.by_type('IfcRelFillsElement'))==sum(o.kind != 'Passage' for o in apertures)
     ifc_walls = model.by_type('IfcWall')
     assert len(ifc_walls) == len(walls)
     connections = model.by_type('IfcRelConnectsElements', include_subtypes=False)
@@ -187,6 +189,8 @@ def main():
     parser.add_argument('--layout', type=Path, required=True, help='SpatialLM prediction TXT file')
     parser.add_argument('--point_cloud', type=Path, required=True, help='Matching binary PLY point cloud')
     parser.add_argument('--output', type=Path, required=True, help='Output IFC file path')
+    parser.add_argument('--infer_passages', action='store_true',
+                        help='Cut additional unfilled passages between rooms from scan evidence (review required)')
     args = parser.parse_args()
 
     for path in (args.layout, args.point_cloud):
@@ -203,17 +207,16 @@ def main():
     if not normalized:
         parser.error(f'No usable walls in layout: {args.layout}')
     initial=[(wall.strip(wall.start,wall.end,wall.line-.10,wall.line+.10),wall.z,wall.z+wall.height) for wall in normalized]
-    # Collinear fragments describe a single face. Build volumetric candidates from paired faces.
-    rough=merge_runs(normalized,.014,.095)
-    rough=merge_runs(rough,.049,.06)
-    wall_candidates,num_pairs=pair_faces(rough)
-    cloud_fitted=estimate_unpaired(wall_candidates,read_cloud(args.point_cloud))
-    wall_candidates=merge_runs(wall_candidates,.050,.250)
+    xyz=read_cloud(args.point_cloud)
+    wall_candidates=fit_walls(normalized,xyz,doors+windows)
+    num_pairs=sum(w.paired for w in wall_candidates)
+    cloud_fitted=sum(w.depth_source=='Point cloud parallel surfaces' for w in wall_candidates)
     adjusted_ends=joints(wall_candidates)
     junction_solids = [(wall.raw_footprint(), round(wall.z, 6), round(wall.z + wall.height, 6)) for wall in wall_candidates]
     walls,rooms,slab=walls_and_rooms(wall_candidates)
     access=[('Door',d) for d in doors]+[('Window',w) for w in windows]
     apertures,unresolved,adjusted_openings=openings(walls,access,{w.name:w for w in raw})
+    passages=infer_passages(walls,rooms,apertures,xyz) if args.infer_passages else []
     new_solids = [(solid.footprint, solid.bottom, solid.top) for w in walls for solid in w.solids]
     junction_volume = sum(p.area * (top - bottom) for p, bottom, top in junction_solids)
     wall_volume = sum(p.area * (top - bottom) for p, bottom, top in new_solids)
@@ -227,16 +230,18 @@ def main():
            'wall_groups':len(polygons(unary_union([w.footprint for w in walls]))),
            'disconnected_wall_profiles':sum(len(polygons(w.footprint))>1 for w in walls),
            'door':sum(o.kind=='Door' for o in apertures),'window':sum(o.kind=='Window' for o in apertures),
+           'passages_for_review':len(passages),
            'duplicates_openings':len(access)-len(apertures)-len(unresolved),'unresolved_openings':unresolved,
            'adjusted_openings':adjusted_openings, 'furnishing':len(objects)}
     assert stats['wall_overlap_after_m3']<1e-5
     assert abs(volume_change) < 1e-5, volume_change
     print(json.dumps(stats,ensure_ascii=True),flush=True)
+    all_openings = apertures + passages
 
     with tempfile.TemporaryDirectory(prefix='spatiallm-ifc-') as directory:
         staged_path = Path(directory) / 'model.ifc'
-        build_model(stem,walls,rooms,slab,apertures,objects).write(str(staged_path))
-        links = verify(staged_path,walls,apertures)
+        build_model(stem,walls,rooms,slab,all_openings,objects).write(str(staged_path))
+        links = verify(staged_path,walls,all_openings)
         payload = staged_path.read_bytes()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

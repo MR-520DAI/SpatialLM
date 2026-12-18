@@ -73,7 +73,8 @@ def normalize(walls):
         positive_width = .045 <= raw.thickness <= .45
         out.append(Wall(axis, round(a[1-axis],4), round(min(a[axis], b[axis]),4),
                         round(max(a[axis], b[axis]),4), {raw.name},
-                        raw.z1, raw.height, raw.thickness if positive_width else .16,
+                        round(raw.z1, 6), round(raw.height, 6), raw.thickness if positive_width else .16,
+                        from_faces=positive_width,
                         depth_source='SpatialLM prediction' if positive_width else 'Assumed 160 mm'))
     return out, zero
 
@@ -82,32 +83,6 @@ def overlap(a,b):
 
 def compatible(a,b):
     return a.axis == b.axis and abs(a.z-b.z)<.06 and abs(a.height-b.height)<.1
-
-def merge_runs(walls, offset, gap):
-    walls = sorted(walls, key=lambda w: (-w.from_faces, -w.paired, -w.length, w.axis, w.line, w.start))
-    i = 0
-    while i < len(walls):
-        a = walls[i]
-        merged = False
-        for j in range(i+1,len(walls)):
-            b = walls[j]
-            delta = abs(a.line-b.line)
-            shared = overlap(a, b)
-            if not compatible(a, b) or delta > offset or shared < -gap:
-                continue
-            lateral_touch = delta <= min(a.thickness, b.thickness) / 3 and shared >= -.075
-            if delta > .015 and shared < max(.25, .55 * min(a.length, b.length)) and not lateral_touch:
-                continue
-            if a.from_faces and b.from_faces and abs(a.thickness - b.thickness) > .065:
-                continue
-            a.start, a.end = min(a.start,b.start), max(a.end,b.end)
-            a.sources.update(b.sources)
-            walls.pop(j)
-            merged = True
-            break
-        if not merged:
-            i += 1
-    return walls
 
 def read_cloud(path):
     fields = {}
@@ -137,84 +112,8 @@ def read_cloud(path):
     indices=np.sort(rng.choice(count,size=min(count,850000),replace=False))
     return np.column_stack([data[k][indices] for k in 'xyz'])
 
-def estimate_unpaired(walls, xyz):
-    fitted = 0
-    for wall in walls:
-        if wall.depth_source != 'Assumed 160 mm' or wall.length < .5:
-            continue
-        s = xyz[:,wall.axis]
-        d = xyz[:,1-wall.axis]-wall.line
-        z = xyz[:,2]-wall.z
-        nearby = (s>wall.start+.10)&(s<wall.end-.10)&(z>.35)&(z<min(2.2,wall.height-.25))&(abs(d)<.38)
-        dd, ss, zz = d[nearby], s[nearby], z[nearby]
-        if len(dd)<60:
-            continue
-        def coverage(center):
-            is_near = abs(dd-center)<.022
-            occupancy = set(zip(((ss[is_near]-wall.start)/.22).astype(int), ((zz[is_near]-.35)/.27).astype(int)))
-            return len(occupancy)
-        bins=np.arange(-.375,.385,.01)
-        histogram,edges=np.histogram(dd,bins)
-        centers=(edges[:-1]+edges[1:])*.5
-        peaks=[c for i,c in enumerate(centers[1:-1],1) if histogram[i]>=max(10,histogram[i-1],histogram[i+1])]
-        anchored=sorted((coverage(float(c)),float(c)) for c in peaks if abs(c)<.055)
-        if not anchored or anchored[-1][0]<9:
-            continue
-        support,near=anchored[-1]
-        opposite=sorted((coverage(float(c)),float(c)) for c in peaks if .08<=abs(c-near)<=.31)
-        if not opposite or opposite[-1][0]<max(12,.56*support):
-            continue
-        strength,far=opposite[-1]
-        valley=coverage((near+far)/2)
-        if valley>max(5,.42*min(support,strength)):
-            continue
-        other_side=[weight for weight,c in opposite if (c-near)*(far-near)<0]
-        if other_side and max(other_side)>.76*strength:
-            continue
-        center=wall.line+far/2
-        if any(other is not wall and compatible(wall,other) and overlap(wall,other)>.40
-               and abs(other.line-center)<(other.thickness+abs(far-near))/2-.018 for other in walls):
-            continue
-        wall.line=round(center,4)
-        wall.thickness=round(abs(far-near),4)
-        wall.from_faces=True
-        wall.depth_source='Point cloud parallel surfaces'
-        fitted +=1
-    return fitted
-
-def pair_faces(walls):
-    ranking=[]
-    for (i,a),(j,b) in combinations(enumerate(walls),2):
-        delta=abs(a.line-b.line)
-        shared=overlap(a,b)
-        if (a.depth_source == b.depth_source == 'Assumed 160 mm'
-                and compatible(a,b) and .055<=delta<=.335 and shared>=.38
-                and shared>=.63*min(a.length,b.length) and shared>=.43*max(a.length,b.length)):
-            score=shared + .45*shared/max(a.length,b.length) - .9*max(0.,delta-.22)
-            ranking.append((score,i,j))
-    consumed=set()
-    combined=[]
-    for _,i,j in sorted(ranking,reverse=True):
-        if i in consumed or j in consumed:
-            continue
-        a,b=walls[i],walls[j]
-        low,high=min(a.start,b.start),max(a.end,b.end)
-        if abs(a.start-b.start) > .40 or abs(a.end-b.end) > .40:
-            low,high=max(a.start,b.start),min(a.end,b.end)
-            for original in (a,b):
-                for lo,hi in [(original.start,low),(high,original.end)]:
-                    if hi-lo>.22:
-                        combined.append(Wall(original.axis,original.line,lo,hi,set(original.sources),
-                                             original.z,original.height,original.thickness,depth_source=original.depth_source))
-        combined.append(Wall(a.axis,round((a.line+b.line)/2,4),low,high,a.sources|b.sources,
-                             (a.z+b.z)/2,(a.height+b.height)/2,round(abs(a.line-b.line),4),
-                             paired=True, from_faces=True, depth_source='Paired predicted wall faces'))
-        consumed.update((i,j))
-    combined.extend(w for i,w in enumerate(walls) if i not in consumed)
-    return combined,len(consumed)//2
-
 def joints(walls):
-    """Snap compatible ends to a shared axis intersection, then give them material to trim."""
+    """Snap axes together and form flush butt joints before volume partitioning."""
     candidates = []
     ends = [[wall.start, wall.end] for wall in walls]
     for (i, a), (j, b) in combinations(enumerate(walls), 2):
@@ -252,8 +151,14 @@ def joints(walls):
         wall.start, wall.end = start, end
     for (i, side), j in updates.items():
         wall, other = walls[i], walls[j]
-        if other.start - GRID_SIZE <= wall.line <= other.end + GRID_SIZE:
-            wall.reach[side] = other.thickness / 2
+        if not other.start - GRID_SIZE <= wall.line <= other.end + GRID_SIZE:
+            continue
+        # Through walls own T junctions. At L corners the X wall spans the end cap.
+        # Keep full stock at partial-height joints for per-level partitioning.
+        through = other.start + GRID_SIZE < wall.line < other.end - GRID_SIZE
+        same_levels = abs(wall.z - other.z) < 1e-6 and abs(wall.height - other.height) < 1e-6
+        trim = same_levels and (through or wall.axis == 1) and wall.length > other.thickness
+        wall.reach[side] = (-.5 if trim else .5) * other.thickness
     return len(updates)
 
 def polygons(shape):
@@ -287,7 +192,7 @@ def partition_walls(walls):
                 continue
             profile = footprints[index].difference(occupied)
             occupied = occupied.union(footprints[index])
-            parts = polygons(profile)
+            parts = polygons(profile.simplify(0))
             if not parts:
                 continue
             previous = slices[index][-len(parts):]
@@ -370,10 +275,32 @@ class Opening:
     sources: set
     cut: object
 
+
+def clear_spans(walls, index):
+    """Keep openings clear of jambs, butt ends and perpendicular wall contacts."""
+    wall = walls[index]
+    bounds = wall.footprint.bounds
+    start, end = bounds[wall.axis], bounds[wall.axis + 2]
+    blocked = []
+    for other in walls:
+        if other.axis == wall.axis or wall.footprint.distance(other.footprint) > GRID_SIZE:
+            continue
+        if min(wall.z + wall.height, other.z + other.height) <= max(wall.z, other.z):
+            continue
+        blocked.append((other.line - other.thickness / 2, other.line + other.thickness / 2))
+    for low, high in sorted(blocked):
+        if min(low, end) - start > .04:
+            yield start + .02, min(low, end) - .02
+        start = max(start, high)
+    if end - start > .04:
+        yield start + .02, end - .02
+
+
 def openings(walls, fixtures, original):
     out=[]
     unresolved=[]
     adjusted=[]
+    spans = [list(clear_spans(walls, i)) for i in range(len(walls))]
     for kind,item in fixtures:
         base=original.get(item.parent_wall)
         xy=(item.cx,item.cy)
@@ -389,7 +316,10 @@ def openings(walls, fixtures, original):
             if (required_axis is not None and required_axis != wall.axis) or delta>(.26 if attached else .165):
                 continue
             a,b=s-item.width/2,s+item.width/2
-            lo,hi=max(a,wall.start),min(b,wall.end)
+            span = next(((left, right) for left, right in spans[i] if left < s < right), None)
+            if span is None:
+                continue
+            lo,hi=max(a,span[0]),min(b,span[1])
             if hi-lo<max(.24,.68*item.width):
                 continue
             if required_axis is None and delta>.10:
@@ -403,7 +333,7 @@ def openings(walls, fixtures, original):
             half=wall.thickness/2+.025
             candidate_cut=wall.strip(lo,hi,wall.line-half,wall.line+half)
             coverage = wall.opening_volume(candidate_cut, low, high) / ((hi - lo) * wall.thickness * (high - low))
-            if coverage<.53:
+            if coverage<.995:
                 continue
             score = (hi - lo) / item.width - 2.0 * delta + (.23 if attached else 0.) + .20 * coverage
             possible.append((score, i, lo, hi, low, high, candidate_cut))
@@ -413,7 +343,7 @@ def openings(walls, fixtures, original):
         _, idx, a, b, low, high, cut = max(possible, key=lambda candidate: candidate[:2])
         if b-a<item.width-.04 or abs(low-(item.cz-item.height*.5))>.045 or abs(high-(item.cz+item.height*.5))>.045:
             adjusted.append(item.name)
-        same=next((o for o in out if o.host==idx and abs(o.bottom-low)<.16 and abs(o.top-high)<.19
+        same=next((o for o in out if o.host==idx and o.kind==kind and abs(o.bottom-low)<.16 and abs(o.top-high)<.19
                    and min(o.end,b)-max(o.start,a)>.70*min(b-a,o.end-o.start)),None)
         if same:
             same.sources.add(item.name)
