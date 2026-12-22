@@ -1,0 +1,7 @@
+!CMakeLists.txt
+/deps/
+/build/
+/models/
+/results/
+/bin/
+__pycache__/
