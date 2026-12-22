@@ -9,7 +9,29 @@
 #include <regex>
 #include <iomanip>
 
-std::string generate(const fs::path &dir, const std::string &mode, Embeddings &embeddings, int threads) {
+using Sampler = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
+
+static Sampler makeSampler(const Decoding &cfg) {
+    std::cerr << "Decode: " << cfg.strategy << " seed=" << cfg.seed;
+    if (cfg.strategy == "greedy") {
+        std::cerr << std::endl;
+        return Sampler(llama_sampler_init_greedy(), llama_sampler_free);
+    }
+    std::cerr << " temperature=" << cfg.temperature << " top_k=" << cfg.top_k
+              << " top_p=" << cfg.top_p << std::endl;
+    Sampler chain(llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
+    // Same order as Transformers generate() with do_sample=True and one beam.
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_temp(cfg.temperature));
+    if (cfg.top_k > 0)
+        llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(cfg.top_k));
+    if (cfg.top_p < 1)
+        llama_sampler_chain_add(chain.get(), llama_sampler_init_top_p(cfg.top_p, 1));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_dist(cfg.seed));
+    return chain;
+}
+
+std::string generate(const fs::path &dir, const std::string &mode, Embeddings &embeddings, int threads,
+                     const Decoding &decoding) {
     auto &points = embeddings.values;
     std::ifstream promptFile(dir / (mode + ".prompt"), std::ios::binary);
     std::string prompt((std::istreambuf_iterator<char>(promptFile)), {});
@@ -80,8 +102,7 @@ std::string generate(const fs::path &dir, const std::string &mode, Embeddings &e
     process(nullptr, points.data(), rows, false);
     process(suffix.data(), nullptr, int(suffix.size()), true);
     std::string text;
-    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(llama_sampler_init_greedy(),
-                                                                          llama_sampler_free);
+    auto sampler = makeSampler(decoding);
     for (int i = 0; i < 4096; ++i) {
         auto token = llama_sampler_sample(sampler.get(), ctx.get(), -1);
         if (llama_vocab_is_eog(vocab, token))

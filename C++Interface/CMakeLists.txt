@@ -21,3 +21,12 @@ target_link_libraries(SpatialLM PRIVATE pcl_common pcl_io pcl_filters pcl_search
 set_target_properties(SpatialLM PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/bin")
 add_custom_command(TARGET SpatialLM POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${ORT_BIN}/onnxruntime.dll" "$<TARGET_FILE_DIR:SpatialLM>")
+
+add_executable(VerifyConv EXCLUDE_FROM_ALL tests/verify_conv.cpp src/encoder.cpp)
+target_compile_options(VerifyConv PRIVATE /utf-8 /arch:AVX2)
+target_compile_definitions(VerifyConv PRIVATE SPATIALLM_VERIFY_CONV NOMINMAX)
+target_include_directories(VerifyConv PRIVATE src "${ORT}/build/native/include")
+target_link_libraries(VerifyConv PRIVATE "${ORT_BIN}/onnxruntime.lib")
+set_target_properties(VerifyConv PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/bin")
+add_custom_command(TARGET VerifyConv POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${ORT_BIN}/onnxruntime.dll" "$<TARGET_FILE_DIR:VerifyConv>")

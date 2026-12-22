@@ -158,6 +158,14 @@ void block(Runtime &rt, Cloud &data, int c, const Neighbors &neighbors, const st
 }
 } // namespace
 
+#ifdef SPATIALLM_VERIFY_CONV
+// Run a truncated block graph using the production neighborhood, packing and scatter.
+void runConvolution(Cloud &data, const fs::path &dir, int channels) {
+    Runtime rt(dir, 4);
+    block(rt, data, channels, neighborhood(data.cells), sorted_indices(data.cells, 2), "conv");
+}
+#endif
+
 Embeddings encode(Cloud data, const fs::path &dir, int threads, unsigned seed) {
     Runtime rt(dir, threads);
     const int channels[] = {48, 96, 192, 384, 512}, depths[] = {3, 3, 3, 12, 3};
